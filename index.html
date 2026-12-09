@@ -4,7 +4,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=yes, viewport-fit=cover">
-    <title>旅行记账本 v20261120.1520</title>
+    <title>旅行记账本 v20261209.1700</title>
     <style>
         /* ===== 基础配色 ===== */
         :root {
@@ -803,6 +803,33 @@
                 <span class="action-link delete-link" onclick="resetAppDataWithExport()">⚠️ 重置</span>
             </div>
         </div>
+        <hr style="margin: 20px 0; border-top: 1px dashed var(--border-color);">
+        <div class="form-group">
+            <label>📁 默认导出文件（首次选择后自动覆盖同一文件）</label>
+            <div id="exportTargets" style="display: flex; flex-direction: column; gap: 10px;">
+                <div style="display: flex; flex-wrap: wrap; gap: 8px; align-items: center;">
+                    <strong style="min-width: 80px;">明细数据</strong>
+                    <span id="detailTargetName" style="flex: 1; min-width: 120px; color: #6b7280;">加载中…</span>
+                    <button type="button" id="detailTargetBtn" class="btn btn-sm" onclick="chooseExportTarget('detail')">选择文件</button>
+                    <button type="button" class="btn btn-sm" style="background:#9ca3af;" onclick="unbindExportTarget('detail')">解除绑定</button>
+                </div>
+                <div style="display: flex; flex-wrap: wrap; gap: 8px; align-items: center;">
+                    <strong style="min-width: 80px;">结算单</strong>
+                    <span id="settlementTargetName" style="flex: 1; min-width: 120px; color: #6b7280;">加载中…</span>
+                    <button type="button" id="settlementTargetBtn" class="btn btn-sm" onclick="chooseExportTarget('settlement')">选择文件</button>
+                    <button type="button" class="btn btn-sm" style="background:#9ca3af;" onclick="unbindExportTarget('settlement')">解除绑定</button>
+                </div>
+                <div style="display: flex; flex-wrap: wrap; gap: 8px; align-items: center;">
+                    <strong style="min-width: 80px;">自动备份</strong>
+                    <span id="backupTargetName" style="flex: 1; min-width: 120px; color: #6b7280;">加载中…</span>
+                    <button type="button" id="backupTargetBtn" class="btn btn-sm" onclick="chooseExportTarget('backup')">选择文件</button>
+                    <button type="button" class="btn btn-sm" style="background:#9ca3af;" onclick="unbindExportTarget('backup')">解除绑定</button>
+                </div>
+            </div>
+            <div style="font-size: 0.8em; color: #6b7280; margin-top: 8px; line-height: 1.6;">
+                仅在电脑版 Chrome / Edge 中生效。取消文件选择会中止本次导出；不支持时仍按原方式下载到浏览器下载目录。
+            </div>
+        </div>
     </div>
 </div>
 
@@ -928,6 +955,212 @@
         n.textContent = msg;
         n.classList.add('show');
         setTimeout(() => n.classList.remove('show'), 2800);
+    }
+
+    // ===== 导出目标：首次选择文件，之后自动覆盖同一文件 =====
+    const EXPORT_KINDS = ['detail', 'settlement', 'backup'];
+    const EXPORT_PICKER_TYPES = [{ description: 'CSV 文件', accept: { 'text/csv': ['.csv'] } }];
+    const exportHandleCache = Object.create(null);
+    let exportDBPromise = null;
+
+    function openExportTargetDB() {
+        return new Promise((resolve, reject) => {
+            if (!window.indexedDB) return reject(new Error('IndexedDB unavailable'));
+            const req = indexedDB.open('travelBILL-export-targets', 1);
+            req.onupgradeneeded = () => {
+                const db = req.result;
+                if (!db.objectStoreNames.contains('handles')) db.createObjectStore('handles');
+            };
+            req.onsuccess = () => resolve(req.result);
+            req.onerror = () => reject(req.error || new Error('IndexedDB open failed'));
+        });
+    }
+
+    function getExportDB() {
+        if (!exportDBPromise) exportDBPromise = openExportTargetDB();
+        return exportDBPromise;
+    }
+
+    function exportTimestamp() {
+        const now = new Date();
+        return now.getFullYear() +
+            String(now.getMonth() + 1).padStart(2, '0') +
+            String(now.getDate()).padStart(2, '0') + '_' +
+            String(now.getHours()).padStart(2, '0') +
+            String(now.getMinutes()).padStart(2, '0') +
+            String(now.getSeconds()).padStart(2, '0');
+    }
+
+    function suggestedDetailName() {
+        return `${appData.ledgerName || '未命名'}_明细.csv`;
+    }
+
+    function suggestedSettlementName() {
+        return `结算单（${appData.ledgerName || '未命名'}${exportTimestamp()}）.csv`;
+    }
+
+    function suggestedBackupName() {
+        return `${appData.ledgerName || '未命名'}_备份_${exportTimestamp()}.csv`;
+    }
+
+    function loadExportHandles() {
+        return getExportDB().then(db => Promise.all(EXPORT_KINDS.map(kind => new Promise((resolve, reject) => {
+            const tx = db.transaction('handles', 'readonly');
+            const req = tx.objectStore('handles').get(kind);
+            req.onsuccess = () => resolve({ kind, handle: req.result || null });
+            req.onerror = () => reject(req.error || new Error('读取导出目标失败'));
+            tx.onerror = () => reject(tx.error || new Error('读取导出目标失败'));
+        })))).then(entries => {
+            entries.forEach(({ kind, handle }) => { exportHandleCache[kind] = handle; });
+        });
+    }
+
+    function initExportTargets() {
+        loadExportHandles().catch(() => {}).then(() => renderExportTargets());
+    }
+
+    function getExportHandle(kind) {
+        return exportHandleCache[kind] || null;
+    }
+
+    function setExportHandle(kind, handle) {
+        exportHandleCache[kind] = handle;
+        renderExportTargets();
+        getExportDB().then(db => new Promise((resolve, reject) => {
+            const tx = db.transaction('handles', 'readwrite');
+            tx.objectStore('handles').put(handle, kind);
+            tx.oncomplete = resolve;
+            tx.onerror = () => reject(tx.error || new Error('保存导出目标失败'));
+        })).catch(() => showNotification('文件已选择，但记住绑定失败，下次可能需要重新选择'));
+    }
+
+    function clearExportHandle(kind) {
+        exportHandleCache[kind] = null;
+        renderExportTargets();
+        getExportDB().then(db => new Promise((resolve, reject) => {
+            const tx = db.transaction('handles', 'readwrite');
+            tx.objectStore('handles').delete(kind);
+            tx.oncomplete = resolve;
+            tx.onerror = () => reject(tx.error || new Error('删除导出目标失败'));
+        })).catch(() => {});
+    }
+
+    function renderExportTargets() {
+        EXPORT_KINDS.forEach(kind => {
+            const nameEl = document.getElementById(`${kind}TargetName`);
+            const btn = document.getElementById(`${kind}TargetBtn`);
+            const handle = getExportHandle(kind);
+            if (nameEl) nameEl.textContent = handle ? (handle.name || '已绑定文件') : '未绑定';
+            if (btn) btn.textContent = handle ? '重新选择' : '选择文件';
+        });
+    }
+
+    function chooseExportTarget(kind) {
+        const suggested = kind === 'detail' ? suggestedDetailName()
+            : kind === 'settlement' ? suggestedSettlementName()
+            : suggestedBackupName();
+        pickExportHandle(kind, suggested).then(res => {
+            if (res.cancelled) showNotification('已取消选择');
+            else if (res.error) showNotification('选择文件失败，请重试');
+        });
+    }
+
+    function unbindExportTarget(kind) {
+        clearExportHandle(kind);
+        showNotification('已解除绑定');
+    }
+
+    function isAbortError(err) {
+        return !!err && err.name === 'AbortError';
+    }
+
+    function pickExportHandle(kind, suggestedName) {
+        if (typeof window.showSaveFilePicker !== 'function') {
+            return Promise.resolve({ unsupported: true });
+        }
+        return window.showSaveFilePicker({
+            suggestedName,
+            types: EXPORT_PICKER_TYPES
+        }).then(handle => {
+            setExportHandle(kind, handle);
+            return { handle };
+        }).catch(err => {
+            if (isAbortError(err)) return { cancelled: true };
+            return { error: err };
+        });
+    }
+
+    function ensurePermission(handle) {
+        if (!handle || typeof handle.requestPermission !== 'function') return Promise.resolve(true);
+        return handle.requestPermission({ mode: 'readwrite' })
+            .then(status => status === 'granted')
+            .catch(() => false);
+    }
+
+    function ensureExportHandle(kind, suggestedName, options = {}) {
+        const cached = getExportHandle(kind);
+        if (cached) {
+            if (options.skipPermission) return Promise.resolve({ handle: cached });
+            return ensurePermission(cached).then(ok => ok ? { handle: cached } : { denied: true });
+        }
+        return pickExportHandle(kind, suggestedName).then(res => {
+            if (res.unsupported) return { unsupported: true };
+            if (res.cancelled) return { cancelled: true };
+            if (res.error) return { error: res.error };
+            return { handle: res.handle };
+        });
+    }
+
+    function downloadFallback(content, fileName) {
+        const blob = new Blob([content], { type: 'text/csv;charset=utf-8;' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = fileName;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(() => URL.revokeObjectURL(url), 0);
+        return { downloaded: true };
+    }
+
+    function writeToExportTarget(kind, content, suggestedName, options = {}) {
+        return ensureExportHandle(kind, suggestedName, options).then(state => {
+            if (state.cancelled) {
+                showNotification('已取消选择文件，本次未导出');
+                return { cancelled: true };
+            }
+            if (state.denied) {
+                showNotification('没有文件写入权限，已改为下载');
+                return downloadFallback(content, suggestedName);
+            }
+            if (state.unsupported || state.error) {
+                return downloadFallback(content, suggestedName);
+            }
+            const handle = state.handle;
+            return handle.createWritable()
+                .then(writable => writable.write(new Blob([content], { type: 'text/csv;charset=utf-8;' }))
+                    .then(() => writable.close()))
+                .then(() => {
+                    showNotification(`已保存到 ${handle.name || '绑定文件'}`);
+                    return { saved: true, name: handle.name };
+                })
+                .catch(() => {
+                    showNotification('写入绑定文件失败，已改为下载');
+                    return downloadFallback(content, suggestedName);
+                });
+        });
+    }
+
+    function prepareExportTarget(kind, suggestedName) {
+        return ensureExportHandle(kind, suggestedName).then(state => {
+            if (state.cancelled) {
+                showNotification('已取消选择备份文件，导入已中止');
+                return { ready: false };
+            }
+            if (state.denied) showNotification('备份文件权限未授予，将使用下载方式备份');
+            return { ready: true, skipPermission: true };
+        });
     }
 
     function updateHintBannerVisibility() {
@@ -1249,21 +1482,13 @@
     }
 
     // ========== 新增：导出结算单到 CSV ==========
-    function exportSettlementCSV() {
+    async function exportSettlementCSV() {
         if (!appData.participants.length || !appData.expenses.length) {
             return showNotification('暂无数据可导出');
         }
 
         // 1. 生成文件名：结算单（账本名称+日期时间）.csv
-        const bookName = appData.ledgerName || '未命名';
-        const now = new Date();
-        const dateStr = now.getFullYear() +
-            String(now.getMonth() + 1).padStart(2, '0') +
-            String(now.getDate()).padStart(2, '0') + '_' +
-            String(now.getHours()).padStart(2, '0') +
-            String(now.getMinutes()).padStart(2, '0') +
-            String(now.getSeconds()).padStart(2, '0');
-        const fileName = `结算单（${bookName}${dateStr}）.csv`;
+        const fileName = suggestedSettlementName();
 
         // 2. 复用公共统计，确保与页面数字绝对一致
         const stats = computeStats();
@@ -1321,25 +1546,15 @@
         summaryRow += `,${grandTotalAll.toFixed(2)}`;
         csv += summaryRow + '\r\n';
 
-        // 4. 触发浏览器下载
-        const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-        const url = URL.createObjectURL(blob);
-        const link = document.createElement('a');
-        link.href = url;
-        link.download = fileName;
-        document.body.appendChild(link);
-        link.click();
-        document.body.removeChild(link);
-        URL.revokeObjectURL(url);
-        
-        showNotification('结算单导出成功！');
+        // 4. 写入已绑定的结算单文件（不支持时回退下载）
+        return await writeToExportTarget('settlement', csv, fileName);
     }
 
 
     // isBackup=true 时用于导入前强制备份：文件名带时间戳，且不提示“无数据导出”
-    function exportToCSV(isBackup = false) {
+    async function exportToCSV(isBackup = false, options = {}) {
         if (!appData.expenses.length) {
-            if (!isBackup) showNotification('无数据导出');
+            if (!isBackup && !options.silent) showNotification('无数据导出');
             return false;
         }
 
@@ -1377,32 +1592,26 @@
             ].join(',');
         }).join('\n');
 
-        const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv' });
-        const a = document.createElement('a');
-        a.href = URL.createObjectURL(blob);
-        if (isBackup) {
-            const now = new Date();
-            const ts = now.getFullYear() +
-                String(now.getMonth() + 1).padStart(2, '0') +
-                String(now.getDate()).padStart(2, '0') + '_' +
-                String(now.getHours()).padStart(2, '0') +
-                String(now.getMinutes()).padStart(2, '0') +
-                String(now.getSeconds()).padStart(2, '0');
-            a.download = `${appData.ledgerName}_备份_${ts}.csv`;
-        } else {
-            a.download = `${appData.ledgerName}_明细.csv`;
-        }
-        a.click();
-        showNotification(isBackup ? '已自动备份当前账本' : '导出成功（含账本名称和币种配置）');
-        return true;
+        const content = '\uFEFF' + csv;
+        const fileName = isBackup ? suggestedBackupName() : suggestedDetailName();
+        return await writeToExportTarget(isBackup ? 'backup' : 'detail', content, fileName, {
+            skipPermission: !!(isBackup && options.prepared)
+        });
     }
 
     // mode: 'append' 追加导入（默认）| 'overwrite' 覆盖整本账本
-    function handleFileImport(event, mode = 'append') {
+    async function handleFileImport(event, mode = 'append') {
         const file = event.target.files[0];
         if (!file) return;
+        if (appData.expenses.length) {
+            const prepared = await prepareExportTarget('backup', suggestedBackupName());
+            if (!prepared.ready) {
+                event.target.value = '';
+                return;
+            }
+        }
         const reader = new FileReader();
-        reader.onload = (e) => {
+        reader.onload = async (e) => {
             try {
                 const text = e.target.result.replace(/^\uFEFF/, '');
                 const lines = text.split(/\r?\n/).filter(l => l.trim());
@@ -1536,10 +1745,17 @@
                       (toAdd.length ? `，新增成员：${toAdd.join('、')}` : '') +
                       (nameWillSet !== appData.ledgerName ? `，账本名称改为“${nameWillSet}”` : '') +
                       `。\n${backupNote}\n新增模式不会删除原有记录，确认继续？`;
-                if (!confirm(msg)) return;
+                if (!confirm(msg)) {
+                    event.target.value = '';
+                    return;
+                }
 
-                // 强制备份：Blob 在调用时已按旧数据生成，后续修改不会影响备份内容
-                exportToCSV(true);
+                // 强制备份：写入旧数据到已绑定的备份文件（不支持时回退下载）
+                const backupResult = await exportToCSV(true, { prepared: true });
+                if (backupResult && backupResult.cancelled) {
+                    event.target.value = '';
+                    return;
+                }
 
                 if (isOverwrite) {
                     // 覆盖模式：清空后用文件内容重建整本账本
@@ -1577,14 +1793,13 @@
         reader.readAsText(file, 'UTF-8');
     }
 
-    function resetAppDataWithExport() {
-        exportToCSV();
-        setTimeout(() => {
-            if(confirm('重置所有数据？')) {
-                localStorage.removeItem('travelAccountingApp');
-                location.reload();
-            }
-        }, 300);
+    async function resetAppDataWithExport() {
+        const result = await exportToCSV();
+        if (result && result.cancelled) return;
+        if (confirm('重置所有数据？')) {
+            localStorage.removeItem('travelAccountingApp');
+            location.reload();
+        }
     }
 
     function toggleFilterPanel() {
@@ -2074,6 +2289,7 @@
         if (exportBtn) exportBtn.style.display = 'inline-block';
     }
 
+    initExportTargets();
     window.onload = loadData;
 
     // 点击分摊人下拉以外的区域时收起浮层
